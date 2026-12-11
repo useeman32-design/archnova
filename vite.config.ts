@@ -18,5 +18,8 @@ export default defineConfig({
     port: 5173,
     // The Arena preview proxies the dev server under a per-sandbox hostname.
     allowedHosts: true,
+    proxy: {
+      '/api/assistant-proxy': { target: 'http://127.0.0.1:8787', changeOrigin: true },
+    },
   },
 })

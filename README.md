@@ -15,8 +15,16 @@ following the supplied reference mockup.
 
 ```bash
 npm install       # once
-npm run dev       # dev server on http://localhost:5173
 ```
+
+For Cloudflare Workers AI, start the local API proxy in one terminal, then Vite in another:
+
+```bash
+npm run api:dev   # Terminal 1; listens only on 127.0.0.1:8787
+npm run dev       # Terminal 2; Vite on http://localhost:5173 proxies /api/assistant-proxy
+```
+
+If you are using only Groq or Gemini, `npm run dev` alone is enough.
 
 Other scripts:
 
@@ -27,8 +35,11 @@ npm run preview   # serve the production build
 ```
 
 No build-time secrets or Docker are required. Project data is stored in browser `localStorage`.
-The optional Groq key is entered in the assistant and held in that tab's `sessionStorage`; requests
-are sent directly from the browser to Groq, so do not use this on a shared/untrusted browser.
+Groq/Gemini credentials and Cloudflare credentials are entered in Assistant settings and held in
+that tab's `sessionStorage`. Groq and Gemini requests go directly from the browser to those
+providers; Cloudflare requests go through the small local proxy so the browser does not hit
+Cloudflare's non-CORS API directly. Do not use this on a shared/untrusted browser. A public deployment
+should protect provider calls with authentication, rate limiting and a server-side proxy.
 
 ## Routes
 
@@ -80,21 +91,25 @@ src/
   hooks/           useProjects, useLocalStorage, useMediaQuery
 ```
 
-## Groq assistant
+## AI assistant providers
 
-1. Open a project workspace and select **Assistant**.
-2. Paste a Groq API key in the **Groq API key** field. It is held only in the current browser
-   tab's `sessionStorage`; it is not written to project data or chat history.
-3. Keep the default model ID (`openai/gpt-oss-20b`) or enter one available to your account. Use
-   **Check models** to verify the key and load the models your account can use; ArchNova will
-   switch away from an unavailable model automatically.
-4. Describe a new floor plan or changes to existing rooms. The assistant returns a constrained JSON
-   plan, which the app validates and shows for review. **Apply and save** writes accepted edits to
-   the current project and updates the live 2D/3D editor. **Discard** makes no design changes.
+1. Open a project workspace, select **Assistant**, then open **AI provider settings**.
+2. Choose **Groq**, **Google Gemini**, or **Cloudflare Workers AI**. Enter the matching API key/token;
+   Cloudflare also requires the account ID. Credentials are held only in this browser tab's
+   `sessionStorage`; they are not saved in project data or chat history.
+3. Keep the suggested model or enter one available to your account. **Check models** validates Groq
+   or Gemini access; **Test access** sends a small test request to Cloudflare Workers AI.
+4. Describe a new plan or change. ArchNova validates the returned plan and shows it for review.
+   **Apply and save** applies accepted edits to the current project; **Discard** makes no changes.
 
-The browser sends prompts and project context directly to Groq; this prototype has no server proxy.
-Review your provider settings and do not paste secrets into the chat prompt. AI-generated layouts
-are schematic and are not professional, structural, permit, or building-code advice.
+The browser sends prompts and project context to the selected provider. Groq and Gemini are called
+directly; Cloudflare goes through `server/cloudflareProxy.mjs` because its account API is not a
+browser CORS endpoint. The proxy binds to `127.0.0.1` for local use, accepts only Workers AI models,
+and does not log or persist credentials. Start it with `npm run api:dev` before using Cloudflare.
+For production/VPS hosting, put the API behind an authenticated same-origin reverse proxy, keep it
+private from arbitrary callers, and use HTTPS. Provider limits, model availability, and data-use
+terms differ. AI plans are conceptual and are not professional, structural, permit, or building-code
+validation.
 
 ## Remaining prototype boundaries
 

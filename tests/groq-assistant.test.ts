@@ -65,6 +65,57 @@ describe('Groq assistant client', () => {
     }))
   })
 
+  it('uses strict structured output and accepts a multi-block house with independent roofs and block-targeted rooms', async () => {
+    const project = createProjectFromForm(defaultNewProjectForm())
+    const content = JSON.stringify({ reply: 'I prepared two residential blocks.', assumptions: [], unsupported: [], actions: [
+      { type: 'add_room', building: 'Block A', floor: 1, room: { name: 'Living Room', category: 'living', width: 12, length: 10, x: null, y: null } },
+      { type: 'add_room', building: 'Block B', floor: 1, room: { name: 'Kitchen', category: 'kitchen', width: 10, length: 10, x: null, y: null } },
+      { type: 'add_building', name: 'Block A', purpose: { category: 'residential', use: 'main residence', description: null }, role: 'secondary', width: 24, length: 20, floorCount: 1, roof: 'pitched-gable', x: null, y: null, rotationDegrees: null },
+      { type: 'add_building', name: 'Block B', purpose: { category: 'residential', use: 'guest house', description: null }, role: 'service', width: 18, length: 16, floorCount: 1, roof: 'hip', x: null, y: null, rotationDegrees: null },
+    ] })
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetchMock)
+    const history = [{ role: 'user' as const, content: 'Earlier unrelated request: make the bedroom blue.' }]
+    const plan = await requestAssistantPlan({
+      apiKey: 'key', model: DEFAULT_GROQ_MODEL,
+      context: { project, rooms: [], placed: {}, ornaments: [], wallThicknesses: { exterior: 0.75, interior: 0.375 }, walls: [], units: project.plot.units },
+      history, prompt: 'Create a house with two separate blocks: a main residence and a guest house.',
+    })
+    const body = JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))
+    expect(body.stream).toBe(false)
+    expect(body.response_format).toMatchObject({ type: 'json_schema', json_schema: { strict: true, name: 'archnova_multi_building_plan' } })
+    expect(body.response_format.json_schema.schema.properties.actions.items.anyOf).toHaveLength(5)
+    expect(body.messages).toHaveLength(4)
+    expect(body.messages.some((message: { content: string }) => message.content.includes('Earlier unrelated request'))).toBe(false)
+    expect(body.max_completion_tokens).toBe(1700)
+    expect(plan.actions.map((action) => action.type)).toEqual(['add_building', 'add_building', 'add_room', 'add_room'])
+    expect(plan.actions).toMatchObject([
+      { type: 'add_building', name: 'Block A', roof: 'pitched-gable' },
+      { type: 'add_building', name: 'Block B', roof: 'hip' },
+      { type: 'add_room', building: 'Block A', floor: 1, room: { name: 'Living Room' } },
+      { type: 'add_room', building: 'Block B', floor: 1, room: { name: 'Kitchen' } },
+    ])
+    expect(plan.reply).toMatch(/multi-block proposal/i)
+    expect(plan.unsupported).toBeUndefined()
+  })
+
+  it('repairs missing or repeated roof forms deterministically in multi-building plans', async () => {
+    const project = createProjectFromForm(defaultNewProjectForm())
+    const content = JSON.stringify({ reply: 'Two blocks.', actions: [
+      { type: 'add_building', name: 'Block A', purpose: { category: 'residential', use: 'home' }, role: 'secondary', width: 20, length: 18, floorCount: 1, roof: 'hip' },
+      { type: 'add_building', name: 'Block B', purpose: { category: 'residential', use: 'guest house' }, role: 'secondary', width: 16, length: 14, floorCount: 1, roof: 'hip' },
+    ] })
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } })))
+    const plan = await requestAssistantPlan({
+      apiKey: 'key', model: DEFAULT_GROQ_MODEL,
+      context: { project, rooms: [], placed: {}, ornaments: [], wallThicknesses: { exterior: 0.75, interior: 0.375 }, walls: [], units: project.plot.units },
+      history: [], prompt: 'Design a house with two separate buildings.',
+    })
+    const roofs = plan.actions.filter((action) => action.type === 'add_building').map((action) => action.type === 'add_building' && action.roof)
+    expect(roofs).toEqual(['hip', 'flat'])
+    expect(plan.assumptions?.join(' ')).toMatch(/roof forms were made explicit/i)
+  })
+
   it('normalizes room, opening, and furniture operations targeted to a building floor', async () => {
     const project = createProjectFromForm(defaultNewProjectForm())
     const primary = project.buildings?.[0]
@@ -90,7 +141,7 @@ describe('Groq assistant client', () => {
       history: [], prompt: 'Add a bedroom, window, and bed to Block A level 2.',
     })
     const blockRequestBody = JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))
-    expect(blockRequestBody.max_completion_tokens).toBe(2200)
+    expect(blockRequestBody.max_completion_tokens).toBe(1500)
     expect(blockRequestBody.messages[1].content).toContain('Block A')
     expect(plan.actions).toEqual([
       { type: 'add_room', building: 'Block A', floor: 2, room: { name: 'Bedroom', category: 'bedroom', width: 10, length: 10 } },
@@ -287,31 +338,87 @@ describe('Groq assistant client', () => {
       context: { project, rooms: [], placed: {}, ornaments: [], wallThicknesses: { exterior: 0.75, interior: 0.375 }, walls: [], units: 'ft' },
       history: [], prompt: 'Create a house with a 50 by 50 plot and at least two bedrooms and one kitchen.',
     })
-    expect(plan.actions).toEqual([{
-      type: 'create_house', replaceExisting: true, rooms: [
-        { name: 'Bedroom One', category: 'bedroom', width: 12, length: 12 },
-        { name: 'Primary Bedroom', category: 'bedroom', width: 12, length: 12 },
-        { name: 'Kitchen', category: 'kitchen', width: 12, length: 10 },
-      ],
-    }])
+    expect(plan.actions).toHaveLength(1)
+    const housePlan = plan.actions[0]
+    expect(housePlan).toMatchObject({ type: 'create_house', replaceExisting: true })
+    if (housePlan.type !== 'create_house') throw new Error('Expected a house plan action.')
+    expect(housePlan.rooms.map(({ name, category, width, length }) => ({ name, category, width, length }))).toEqual([
+      { name: 'Bedroom One', category: 'bedroom', width: 12, length: 12 },
+      { name: 'Primary Bedroom', category: 'bedroom', width: 12, length: 12 },
+      { name: 'Kitchen', category: 'kitchen', width: 12, length: 10 },
+    ])
+    expect(housePlan.rooms.every((room) => Number.isFinite(room.x) && Number.isFinite(room.y))).toBe(true)
+    expect(plan.assumptions).toContain('Room positions were arranged to keep the plan connected and compact and favor common room adjacencies; review this conceptual layout before applying.')
     expect(plan.plot).toEqual({ width: 50, length: 50, units: 'ft' })
     expect(plan.reply).toMatch(/proposal for review/i)
     expect(plan.reply).not.toMatch(/^Created/i)
     expect(plan.assumptions).toContain('Standard room dimensions were used for any room whose size was omitted.')
   })
 
-  it('does not tell the user a house was created when the returned action is invalid', async () => {
+  it('matches exact room counts while treating minimum counts as lower bounds', async () => {
+    const project = createProjectFromForm(defaultNewProjectForm())
+    const makePlan = (bedrooms: number) => JSON.stringify({
+      reply: 'I prepared a house plan for review.',
+      actions: [{ type: 'create_house', replaceExisting: true, rooms: Array.from({ length: bedrooms }, (_, index) => ({ name: `Bedroom ${index + 1}`, category: 'bedroom', width: 12, length: 12 })) }],
+    })
+    const plans = [makePlan(1), makePlan(3), makePlan(3)]
+    const fetchMock = vi.fn().mockImplementation(() => new Response(JSON.stringify({ choices: [{ message: { content: plans.shift() } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetchMock)
+    const request = (prompt: string) => requestAssistantPlan({
+      apiKey: 'key', model: DEFAULT_GROQ_MODEL,
+      context: { project, rooms: [], placed: {}, ornaments: [], wallThicknesses: { exterior: 0.75, interior: 0.375 }, walls: [], units: 'ft' },
+      history: [], prompt,
+    })
+
+    const added = await request('Create a two-bedroom house on a 50 by 50 plot.')
+    const trimmed = await request('Create a 2-bedroom house on a 50 by 50 plot.')
+    const minimum = await request('Create a house with at least two bedrooms on a 50 by 50 plot.')
+    const houseRooms = (plan: Awaited<ReturnType<typeof requestAssistantPlan>>) => {
+      const house = plan.actions.find((action) => action.type === 'create_house')
+      if (house?.type !== 'create_house') throw new Error('Expected a house plan action.')
+      return house.rooms
+    }
+    expect(houseRooms(added)).toHaveLength(2)
+    expect(added.assumptions?.some((item) => /Bedroom count was adjusted from 1 to 2/.test(item))).toBe(true)
+    expect(houseRooms(trimmed)).toHaveLength(2)
+    expect(trimmed.assumptions?.some((item) => /Bedroom count was adjusted from 3 to 2/.test(item))).toBe(true)
+    expect(houseRooms(minimum)).toHaveLength(3)
+    expect(minimum.assumptions?.some((item) => /Bedroom count/.test(item))).toBe(false)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('preserves a valid model layout when the user specifies a room direction', async () => {
+    const project = createProjectFromForm(defaultNewProjectForm())
+    const content = JSON.stringify({ reply: 'I prepared the requested layout.', actions: [{ type: 'create_house', rooms: [
+      { name: 'Living Room', category: 'living', width: 12, length: 10, x: 2, y: 2 },
+      { name: 'Kitchen', category: 'kitchen', width: 10, length: 10, x: 14, y: 2 },
+    ] }] })
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } })))
+    const plan = await requestAssistantPlan({
+      apiKey: 'key', model: DEFAULT_GROQ_MODEL,
+      context: { project, rooms: [], placed: {}, ornaments: [], wallThicknesses: { exterior: 0.75, interior: 0.375 }, walls: [], units: 'ft' },
+      history: [], prompt: 'Create a house with the kitchen east of the living room.',
+    })
+    const house = plan.actions.find((action) => action.type === 'create_house')
+    expect(house?.type).toBe('create_house')
+    if (house?.type === 'create_house') expect(house.rooms.map(({ x, y }) => ({ x, y }))).toEqual([{ x: 2, y: 2 }, { x: 14, y: 2 }])
+    expect(plan.assumptions).toBeUndefined()
+  })
+
+  it('retries an invalid house plan once without ever claiming it was created', async () => {
     const project = createProjectFromForm(defaultNewProjectForm())
     const planText = JSON.stringify({
       reply: 'Created your home.', plot: { width: 50, length: 50, units: 'ft' },
       actions: [{ type: 'create_house', rooms: [{ name: 'Unknown', category: 'invented-room', width: 12, length: 12 }] }],
     })
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ choices: [{ message: { content: planText } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } })))
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ choices: [{ message: { content: planText } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetchMock)
     const plan = await requestAssistantPlan({
       apiKey: 'key', model: DEFAULT_GROQ_MODEL,
       context: { project, rooms: [], placed: {}, ornaments: [], wallThicknesses: { exterior: 0.75, interior: 0.375 }, walls: [], units: 'ft' },
       history: [], prompt: 'Create a house on a 50 by 50 plot.',
     })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
     expect(plan.actions).toEqual([])
     expect(plan.plot).toBeUndefined()
     expect(plan.reply).toMatch(/not created/i)

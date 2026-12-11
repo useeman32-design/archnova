@@ -6,6 +6,7 @@
   "description": "ArchNova \u2014 AI house design & visualisation studio (Pixel Studios). Frontend-first prototype.",
   "scripts": {
     "dev": "vite",
+    "api:dev": "node server/cloudflareProxy.mjs",
     "build": "tsc -b && vite build",
     "build:pages": "tsc -b && BASE_PATH=/archnova/ vite build && cp dist/index.html dist/404.html",
     "preview": "vite preview",

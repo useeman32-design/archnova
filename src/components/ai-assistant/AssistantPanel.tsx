@@ -1,15 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
 import { AppWindow, ArrowUp, BedDouble, Box, Bug, Car, Check, Copy, DoorOpen, Eye, EyeOff, Fence, Flower2, Home, Lamp, Loader2, Settings2, ShieldCheck, Sofa, Sparkles, Sprout, TreePalm, Trash2, Trees, X } from 'lucide-react'
 import type { ArchitecturalWall, ChatMessage, PlacedItem, Project, Room, RoomCategory, Units } from '@/types'
-import { DEFAULT_GROQ_MODEL, localSmallTalkReply, requestAssistantPlan, testGroqConnection, type AssistantAction, type AssistantDebugEvent, type AssistantPlan, type AssistantSiteItem } from '@/services/groqAssistant'
+import { ASSISTANT_PROVIDERS, defaultAssistantModel, localSmallTalkReply, requestAssistantPlan, testAssistantConnection, type AssistantAction, type AssistantDebugEvent, type AssistantPlan, type AssistantProvider, type AssistantSiteItem } from '@/services/groqAssistant'
 import type { ApplyAssistantPlanResult } from '@/lib/applyAssistantPlan'
 import { useLocalStorage } from '@/hooks/useLocalStorage'
 import { storageKeys } from '@/lib/storage'
 import { uid } from '@/lib/id'
 import { TOOL_GROUPS, type ToolVariant } from '@/data/toolLibrary'
 
-const GROQ_KEY_STORAGE = 'archnova:groq-api-key'
-const GROQ_MODEL_STORAGE = 'archnova:groq-model'
+const PROVIDER_STORAGE = 'archnova:assistant-provider'
+const providerKeyStorage = (provider: AssistantProvider) => `archnova:${provider}-api-key`
+const providerModelStorage = (provider: AssistantProvider) => `archnova:${provider}-model`
+const CLOUDFLARE_ACCOUNT_STORAGE = 'archnova:cloudflare-account-id'
 type DebugStatus = AssistantDebugEvent['status']
 type SiteFitChoice = NonNullable<AssistantPlan['siteFitMode']>
 type ClarificationDraft = { originalPrompt: string; clarification: NonNullable<AssistantPlan['clarification']>; answers: Record<string, string>; otherText: Record<string, string> }
@@ -53,8 +55,14 @@ export function AssistantPanel({
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
   const [testingKey, setTestingKey] = useState(false)
-  const [apiKey, setApiKey] = useState(readSessionValue(GROQ_KEY_STORAGE))
-  const [model, setModel] = useState(readSessionValue(GROQ_MODEL_STORAGE) || DEFAULT_GROQ_MODEL)
+  const [provider, setProvider] = useState<AssistantProvider>(readAssistantProvider)
+  const [apiKey, setApiKey] = useState(() => readSessionValue(providerKeyStorage(readAssistantProvider())) || readSessionValue('archnova:groq-api-key'))
+  const [accountId, setAccountId] = useState(readSessionValue(CLOUDFLARE_ACCOUNT_STORAGE))
+  const [model, setModel] = useState(() => {
+    const storedProvider = readSessionValue(PROVIDER_STORAGE)
+    const initialProvider = ASSISTANT_PROVIDERS.some((item) => item.id === storedProvider) ? storedProvider as AssistantProvider : 'groq'
+    return readSessionValue(providerModelStorage(initialProvider)) || defaultAssistantModel(initialProvider)
+  })
   const [availableModels, setAvailableModels] = useState<string[]>([])
   const [showKey, setShowKey] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -79,7 +87,7 @@ export function AssistantPanel({
       at: new Date().toISOString(),
       stage,
       status,
-      details: sanitizeDebugDetails(details, apiKey),
+      details: sanitizeDebugDetails(details, collectProviderSecrets()),
     }].slice(-160))
   }
 
@@ -109,41 +117,66 @@ export function AssistantPanel({
     setConnectionStatus('')
     setRequestError('')
     try {
-      if (value.trim()) sessionStorage.setItem(GROQ_KEY_STORAGE, value.trim())
-      else sessionStorage.removeItem(GROQ_KEY_STORAGE)
+      if (value.trim()) sessionStorage.setItem(providerKeyStorage(provider), value.trim())
+      else sessionStorage.removeItem(providerKeyStorage(provider))
     } catch { /* Browser storage may be disabled; the in-memory key still works. */ }
+  }
+
+  const updateAccountId = (value: string) => {
+    setAccountId(value)
+    setConnectionStatus('')
+    try {
+      if (value.trim()) sessionStorage.setItem(CLOUDFLARE_ACCOUNT_STORAGE, value.trim())
+      else sessionStorage.removeItem(CLOUDFLARE_ACCOUNT_STORAGE)
+    } catch { /* Browser storage may be disabled; the in-memory value still works. */ }
   }
 
   const updateModel = (value: string) => {
     setModel(value)
     setConnectionStatus('')
     try {
-      if (value.trim()) sessionStorage.setItem(GROQ_MODEL_STORAGE, value.trim())
-      else sessionStorage.removeItem(GROQ_MODEL_STORAGE)
+      if (value.trim()) sessionStorage.setItem(providerModelStorage(provider), value.trim())
+      else sessionStorage.removeItem(providerModelStorage(provider))
     } catch { /* Model remains available for this component session. */ }
+  }
+
+  const updateProvider = (value: string) => {
+    if (!ASSISTANT_PROVIDERS.some((item) => item.id === value)) return
+    const nextProvider = value as AssistantProvider
+    setProvider(nextProvider)
+    setApiKey(readSessionValue(providerKeyStorage(nextProvider)) || (nextProvider === 'groq' ? readSessionValue('archnova:groq-api-key') : ''))
+    setModel(readSessionValue(providerModelStorage(nextProvider)) || defaultAssistantModel(nextProvider))
+    setAvailableModels([])
+    setConnectionStatus('')
+    setRequestError('')
+    try { sessionStorage.setItem(PROVIDER_STORAGE, nextProvider) } catch { /* Provider remains selected in memory. */ }
   }
 
   const testKey = async () => {
     if (!apiKey.trim()) {
-      recordDebug('connection-check.failed', 'error', { reason: 'No API key entered.' })
-      setConnectionStatus('Paste a Groq API key first.')
+      recordDebug('connection-check.failed', 'error', { provider, reason: 'No API key/token entered.' })
+      setConnectionStatus(`Enter your ${assistantProviderName(provider)} credentials first.`)
+      return
+    }
+    if (provider === 'cloudflare' && !accountId.trim()) {
+      setConnectionStatus('Enter your Cloudflare Account ID first.')
       return
     }
     setTestingKey(true)
-    setConnectionStatus('Checking key and model…')
-    recordDebug('connection-check.started', 'info', { model, apiKeyPresent: true })
+    setConnectionStatus(provider === 'cloudflare' ? 'Testing Workers AI access…' : 'Checking credentials and available models…')
+    recordDebug('connection-check.started', 'info', { provider, model, apiKeyPresent: true, accountIdPresent: provider === 'cloudflare' && Boolean(accountId.trim()) })
     try {
-      const result = await testGroqConnection(apiKey, model)
-      recordDebug('connection-check.succeeded', 'success', { selectedModel: result.selectedModel, availableModels: result.models })
+      const result = await testAssistantConnection({ provider, apiKey, accountId, model })
+      recordDebug('connection-check.succeeded', 'success', { provider, selectedModel: result.selectedModel, availableModels: result.models })
       setAvailableModels(result.models)
-      const previousModel = model.trim() || DEFAULT_GROQ_MODEL
+      const previousModel = model.trim() || defaultAssistantModel(provider)
       if (result.selectedModel !== previousModel) updateModel(result.selectedModel)
       setConnectionStatus(result.selectedModel === previousModel
-        ? `Key verified — ${result.selectedModel} is available.`
-        : `Key verified. Switched to an available model: ${result.selectedModel}.`)
+        ? `Connection verified — ${result.selectedModel} is available.`
+        : `Connected. Switched to an available model: ${result.selectedModel}.`)
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Could not verify the Groq key.'
-      recordDebug('connection-check.failed', 'error', { error: message })
+      const message = error instanceof Error ? error.message : `Could not verify ${assistantProviderName(provider)} credentials.`
+      recordDebug('connection-check.failed', 'error', { provider, error: message })
       setConnectionStatus(message)
     } finally {
       setTestingKey(false)
@@ -165,7 +198,7 @@ export function AssistantPanel({
     }
     const smallTalk = localSmallTalkReply(text)
     if (smallTalk) {
-      recordDebug('assistant.local-response', 'success', { prompt: text, reply: smallTalk, outcome: 'handled-without-Groq' })
+      recordDebug('assistant.local-response', 'success', { prompt: text, reply: smallTalk, outcome: 'handled-locally-without-provider-call' })
       setInput('')
       setRequestError('')
       setMessages((previous) => [...previous,
@@ -174,10 +207,10 @@ export function AssistantPanel({
       ])
       return
     }
-    if (!apiKey.trim()) {
-      recordDebug('assistant.request-blocked', 'error', { reason: 'No Groq API key configured.' })
+    if (!apiKey.trim() || (provider === 'cloudflare' && !accountId.trim())) {
+      recordDebug('assistant.request-blocked', 'error', { provider, reason: !apiKey.trim() ? 'No provider key/token configured.' : 'No Cloudflare Account ID configured.' })
       setSettingsOpen(true)
-      setRequestError('Paste your Groq API key in Groq settings before sending a prompt.')
+      setRequestError(!apiKey.trim() ? provider === 'groq' ? 'Paste your Groq API key in Groq settings before sending a prompt.' : `Add your ${assistantProviderName(provider)} credentials in AI settings before sending a prompt.` : 'Add your Cloudflare Account ID in AI settings before sending a prompt.')
       return
     }
     if (shouldAskForLargeBrief(text)) {
@@ -214,7 +247,9 @@ export function AssistantPanel({
     ])
     try {
       const plan = await requestAssistantPlan({
+        provider,
         apiKey,
+        accountId,
         model,
         context: { project, rooms, placed, ornaments, wallThicknesses, walls, units },
         history,
@@ -236,7 +271,7 @@ export function AssistantPanel({
         ? { ...message, text: visibleReply || 'I have prepared a response.', pending: false }
         : message))
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'The Groq request failed. Try again.'
+      const message = error instanceof Error ? error.message : `${assistantProviderName(provider)} request failed. Try again.`
       recordDebug('assistant.request-failed', 'error', { error: message })
       setRequestError('')
       setMessages((previous) => previous.map((item) => item.id === pendingId
@@ -361,7 +396,7 @@ export function AssistantPanel({
           </div>
         </div>
         <div className="flex items-center gap-1">
-          <button type="button" onClick={() => setSettingsOpen((open) => !open)} aria-expanded={settingsOpen} className={`flex h-8 w-8 items-center justify-center rounded-lg ${settingsOpen ? 'bg-brand-50 text-brand-700' : 'text-muted hover:bg-canvas-soft hover:text-ink-text'}`} aria-label={settingsOpen ? 'Hide Groq settings' : 'Groq settings'} title="Groq settings"><Settings2 className="h-4 w-4" /></button>
+          <button type="button" onClick={() => setSettingsOpen((open) => !open)} aria-expanded={settingsOpen} className={`flex h-8 w-8 items-center justify-center rounded-lg ${settingsOpen ? 'bg-brand-50 text-brand-700' : 'text-muted hover:bg-canvas-soft hover:text-ink-text'}`} aria-label={settingsOpen ? `Hide ${assistantProviderName(provider)} settings` : `${assistantProviderName(provider)} settings`} title={`${assistantProviderName(provider)} settings`}><Settings2 className="h-4 w-4" /></button>
           <button type="button" onClick={() => { setDebugOpen((previous) => !previous); setDebugCopyStatus('') }} aria-expanded={debugOpen} className={`relative flex h-8 w-8 items-center justify-center rounded-lg ${debugOpen ? 'bg-amber-50 text-amber-700' : 'text-muted hover:bg-canvas-soft hover:text-ink-text'}`} aria-label={debugOpen ? 'Hide assistant diagnostics' : `Show assistant diagnostics (${debugEntries.length} events)`} title={`Assistant diagnostics · ${debugEntries.length} events`}><Bug className="h-4 w-4" />{debugEntries.length ? <span className="absolute -right-1 -top-1 min-w-4 rounded-full bg-amber-500 px-1 text-[8px] font-bold leading-4 text-white">{debugEntries.length > 99 ? '99+' : debugEntries.length}</span> : null}</button>
           <button type="button" onClick={clearConversation} className="flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-canvas-soft hover:text-ink-text" aria-label="Clear conversation" title="Clear conversation"><Trash2 className="h-4 w-4" /></button>
           <button type="button" onClick={onClose} className="flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-canvas-soft hover:text-ink-text" aria-label="Close assistant"><X className="h-4 w-4" /></button>
@@ -369,26 +404,36 @@ export function AssistantPanel({
       </div>
 
       {settingsOpen ? (
-        <section className="space-y-2.5 border-b border-line bg-brand-50/60 px-3.5 py-3" aria-label="Groq API settings">
+        <section className="space-y-2.5 border-b border-line bg-brand-50/60 px-3.5 py-3" aria-label="AI provider settings">
+          <div className="space-y-1">
+            <label htmlFor="assistant-provider" className="text-[11px] font-semibold uppercase tracking-wide text-brand-900">AI provider</label>
+            <select id="assistant-provider" value={provider} onChange={(event) => updateProvider(event.target.value)} className="w-full rounded-lg border border-brand-200 bg-white px-3 py-2 text-[12px] text-ink-text focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20">
+              {ASSISTANT_PROVIDERS.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+            </select>
+          </div>
           <div className="flex items-center justify-between gap-2">
-            <label htmlFor="groq-api-key" className="text-[11px] font-semibold uppercase tracking-wide text-brand-900">Groq API key</label>
-            <a href="https://console.groq.com/keys" target="_blank" rel="noreferrer" className="ml-auto text-[10px] font-medium text-brand-700 underline underline-offset-2">Get a key</a>
-            <button type="button" onClick={() => void testKey()} disabled={testingKey || !apiKey.trim()} className="rounded-md border border-brand-200 bg-white px-2.5 py-1 text-[11px] font-medium text-brand-800 disabled:opacity-50">
-              {testingKey ? 'Checking…' : 'Check models'}
+            <label htmlFor="assistant-api-key" className="text-[11px] font-semibold uppercase tracking-wide text-brand-900">{provider === 'cloudflare' ? 'Cloudflare API token' : `${provider === 'gemini' ? 'Gemini' : 'Groq'} API key`}</label>
+            <a href={provider === 'groq' ? 'https://console.groq.com/keys' : provider === 'gemini' ? 'https://aistudio.google.com/apikey' : 'https://dash.cloudflare.com/profile/api-tokens'} target="_blank" rel="noreferrer" className="ml-auto text-[10px] font-medium text-brand-700 underline underline-offset-2">Get credentials</a>
+            <button type="button" onClick={() => void testKey()} disabled={testingKey || !apiKey.trim() || (provider === 'cloudflare' && !accountId.trim())} className="rounded-md border border-brand-200 bg-white px-2.5 py-1 text-[11px] font-medium text-brand-800 disabled:opacity-50">
+              {testingKey ? 'Checking…' : provider === 'cloudflare' ? 'Test access' : 'Check models'}
             </button>
           </div>
           <div className="flex gap-1.5">
-            <input id="groq-api-key" type={showKey ? 'text' : 'password'} value={apiKey} onChange={(event) => updateApiKey(event.target.value)} autoComplete="off" spellCheck={false} placeholder="Paste Groq API key" className="min-w-0 flex-1 rounded-lg border border-brand-200 bg-white px-3 py-2 text-[12px] text-ink-text placeholder:text-faint focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20" />
-            <button type="button" onClick={() => setShowKey((visible) => !visible)} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-brand-200 bg-white text-muted" aria-label={showKey ? 'Hide API key' : 'Show API key'}>{showKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}</button>
-            {apiKey ? <button type="button" onClick={() => updateApiKey('')} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-brand-200 bg-white text-muted" aria-label="Clear API key" title="Clear API key"><X className="h-4 w-4" /></button> : null}
+            <input id="assistant-api-key" type={showKey ? 'text' : 'password'} value={apiKey} onChange={(event) => updateApiKey(event.target.value)} autoComplete="off" spellCheck={false} placeholder={provider === 'cloudflare' ? 'Paste Cloudflare API token' : `Paste ${provider === 'gemini' ? 'Gemini' : 'Groq'} API key`} className="min-w-0 flex-1 rounded-lg border border-brand-200 bg-white px-3 py-2 text-[12px] text-ink-text placeholder:text-faint focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20" />
+            <button type="button" onClick={() => setShowKey((visible) => !visible)} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-brand-200 bg-white text-muted" aria-label={showKey ? 'Hide API credential' : 'Show API credential'}>{showKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}</button>
+            {apiKey ? <button type="button" onClick={() => updateApiKey('')} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-brand-200 bg-white text-muted" aria-label="Clear API credential" title="Clear API credential"><X className="h-4 w-4" /></button> : null}
           </div>
+          {provider === 'cloudflare' ? <div className="space-y-1">
+            <label htmlFor="cloudflare-account-id" className="text-[11px] font-medium text-brand-900">Cloudflare Account ID</label>
+            <input id="cloudflare-account-id" value={accountId} onChange={(event) => updateAccountId(event.target.value)} autoComplete="off" spellCheck={false} placeholder="Account ID from Cloudflare dashboard" className="w-full rounded-lg border border-brand-200 bg-white px-3 py-2 text-[12px] text-ink-text placeholder:text-faint focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20" />
+          </div> : null}
           <div className="flex items-center gap-2">
-            <label htmlFor="groq-model" className="shrink-0 text-[11px] font-medium text-brand-900">Model</label>
-            <input id="groq-model" list="groq-model-options" value={model} onChange={(event) => updateModel(event.target.value)} placeholder={DEFAULT_GROQ_MODEL} className="min-w-0 flex-1 rounded-md border border-brand-200 bg-white px-2 py-1.5 text-[11px] text-ink-text focus:border-brand-500 focus:outline-none" />
-            <datalist id="groq-model-options">{availableModels.map((id) => <option key={id} value={id} />)}</datalist>
+            <label htmlFor="assistant-model" className="shrink-0 text-[11px] font-medium text-brand-900">Model</label>
+            <input id="assistant-model" list="assistant-model-options" value={model} onChange={(event) => updateModel(event.target.value)} placeholder={defaultAssistantModel(provider)} className="min-w-0 flex-1 rounded-md border border-brand-200 bg-white px-2 py-1.5 text-[11px] text-ink-text focus:border-brand-500 focus:outline-none" />
+            <datalist id="assistant-model-options">{availableModels.map((id) => <option key={id} value={id} />)}</datalist>
           </div>
-          <p className="text-[10px] leading-relaxed text-brand-900/75">The key is kept in this tab only. Groq receives your prompt and a summary of this project.</p>
-          {connectionStatus ? <p role="status" className={`text-[10.5px] leading-relaxed ${/verified/i.test(connectionStatus) ? 'text-emerald-700' : 'text-brand-900'}`}>{/verified/i.test(connectionStatus) ? <Check className="mr-1 inline h-3 w-3" /> : null}{connectionStatus}</p> : null}
+          <p className="text-[10px] leading-relaxed text-brand-900/75">Credentials and model choice stay in this browser tab. Requests include a summary of this project. {provider === 'cloudflare' ? 'Cloudflare requests use the local ArchNova proxy; run npm run api:dev in a separate terminal.' : `Requests go directly to ${assistantProviderName(provider)}.`} For a public deployment, use a protected server-side proxy.</p>
+          {connectionStatus ? <p role="status" className={`text-[10.5px] leading-relaxed ${/verified|connected/i.test(connectionStatus) ? 'text-emerald-700' : 'text-brand-900'}`}>{/verified|connected/i.test(connectionStatus) ? <Check className="mr-1 inline h-3 w-3" /> : null}{connectionStatus}</p> : null}
         </section>
       ) : null}
 
@@ -401,7 +446,7 @@ export function AssistantPanel({
         ) : messages.map((message) => (
           <div key={message.id} className={message.role === 'user' ? 'flex justify-end' : ''}>
             <div className={`max-w-[88%] whitespace-pre-wrap rounded-2xl px-3.5 py-2.5 text-[13px] leading-relaxed ${message.role === 'user' ? 'bg-brand-600 text-white' : 'border border-line bg-canvas-soft/70 text-ink-text'}`}>
-              {message.pending ? <span className="inline-flex items-center gap-1.5 text-muted"><Loader2 className="h-3.5 w-3.5 animate-spin text-brand-600" />{message.text || 'Connecting to Groq…'}</span> : message.text}
+              {message.pending ? <span className="inline-flex items-center gap-1.5 text-muted"><Loader2 className="h-3.5 w-3.5 animate-spin text-brand-600" />{message.text || `Connecting to ${assistantProviderName(provider)}…`}</span> : message.text}
             </div>
           </div>
         ))}
@@ -476,19 +521,21 @@ export function AssistantPanel({
   )
 }
 
-function sanitizeDebugDetails(value: unknown, apiKey: string): unknown {
+function sanitizeDebugDetails(value: unknown, apiKeys: string[]): unknown {
   if (typeof value === 'string') {
     let safe = value
-    const key = apiKey.trim()
-    if (key.length >= 8) safe = safe.split(key).join('[REDACTED API KEY]')
-    return safe.replace(/\b(?:gsk_[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{20,})\b/g, '[REDACTED TOKEN]')
+    for (const apiKey of apiKeys) {
+      const key = apiKey.trim()
+      if (key.length >= 8) safe = safe.split(key).join('[REDACTED API CREDENTIAL]')
+    }
+    return safe.replace(/\b(?:gsk_[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{30,})\b/g, '[REDACTED TOKEN]')
       .replace(/\bBearer\s+[^\s,}"']+/gi, 'Bearer [REDACTED]')
   }
-  if (Array.isArray(value)) return value.map((item) => sanitizeDebugDetails(item, apiKey))
+  if (Array.isArray(value)) return value.map((item) => sanitizeDebugDetails(item, apiKeys))
   if (value && typeof value === 'object') {
     return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, item]) => [
       key,
-      /^(?:api[-_]?key|authorization|access[-_]?token|secret)$/i.test(key) ? '[REDACTED]' : sanitizeDebugDetails(item, apiKey),
+      /^(?:api[-_]?key|authorization|access[-_]?token|secret)$/i.test(key) ? '[REDACTED]' : sanitizeDebugDetails(item, apiKeys),
     ]))
   }
   return value
@@ -501,6 +548,42 @@ function formatDebugLog(entries: DebugEntry[]): string {
   ].filter(Boolean).join('\n')).join('\n\n')
 }
 
+function HouseLayoutPreview({ rooms, plot, units }: { rooms: Extract<AssistantAction, { type: 'create_house' }>['rooms']; plot?: { width?: number; length?: number; units?: Units }; units: Units }) {
+  const positionedRooms = rooms.filter((room) => room.x !== undefined && room.y !== undefined)
+  if (!positionedRooms.length) return null
+  const plotWidth = Math.max(plot?.width ?? 0, ...positionedRooms.map((room) => room.x! + room.width))
+  const plotLength = Math.max(plot?.length ?? 0, ...positionedRooms.map((room) => room.y! + room.length))
+  if (!(plotWidth > 0 && plotLength > 0)) return null
+  const scale = Math.min(300 / plotWidth, 160 / plotLength)
+  const contentWidth = plotWidth * scale
+  const contentHeight = plotLength * scale
+  const left = 10 + (300 - contentWidth) / 2
+  const top = 10 + (160 - contentHeight) / 2
+  const colorFor = (category: RoomCategory) => ({
+    living: '#dbeafe', dining: '#ffedd5', kitchen: '#fef3c7', bedroom: '#ede9fe', bathroom: '#ccfbf1',
+    study: '#e0e7ff', garage: '#e5e7eb', storage: '#f3f4f6', porch: '#dcfce7', balcony: '#d1fae5',
+    laundry: '#fce7f3', garden: '#dcfce7', pool: '#cffafe', circulation: '#fef9c3', other: '#e2e8f0',
+  }[category])
+  return <div className="mt-2 rounded-md border border-line bg-slate-50 p-2">
+    <svg viewBox="0 0 320 180" role="img" aria-label="Proposed room layout preview" className="block max-h-40 w-full" preserveAspectRatio="xMidYMid meet">
+      <rect x={left} y={top} width={contentWidth} height={contentHeight} fill="#ffffff" stroke="#64748b" strokeWidth="1.5" />
+      {positionedRooms.map((room) => {
+        const x = left + room.x! * scale
+        const y = top + (plotLength - room.y! - room.length) * scale
+        const width = room.width * scale
+        const height = room.length * scale
+        const label = room.name.length > 16 ? `${room.name.slice(0, 15)}…` : room.name
+        return <g key={room.name}>
+          <title>{`${room.name} · ${room.width} × ${room.length} ${plot?.units ?? units}`}</title>
+          <rect x={x} y={y} width={width} height={height} fill={colorFor(room.category)} stroke="#475569" strokeWidth="1" />
+          {width >= 42 && height >= 19 ? <text x={x + width / 2} y={y + height / 2} textAnchor="middle" dominantBaseline="middle" fontSize="8" fill="#0f172a">{label}</text> : null}
+        </g>
+      })}
+    </svg>
+    <p className="mt-1 text-center text-[9px] text-muted">Conceptual room layout · {plotWidth} × {plotLength} {plot?.units ?? units}</p>
+  </div>
+}
+
 function PlanPreview({ plan, onApply, onDiscard, onChooseVariant, busy, progress, units }: { plan: AssistantPlan; onApply: () => void; onDiscard: () => void; onChooseVariant: (actionIndex: number, variant: ToolVariant) => void; busy: boolean; progress: { current: number; total: number; label: string } | null; units: Units }) {
   const hasApplicableChanges = plan.actions.length > 0 || Boolean(plan.project) || Boolean(plan.plot) || Boolean(plan.wallThicknesses)
   const hasUnsupported = Boolean(plan.unsupported?.length)
@@ -511,6 +594,7 @@ function PlanPreview({ plan, onApply, onDiscard, onChooseVariant, busy, progress
       <ul className="mt-2 space-y-1.5">
         {plan.actions.map((action, index) => <li key={`${action.type}-${index}`} className="rounded-md bg-white/80 px-2.5 py-2 text-[11px] text-ink-text">
           <p>{describeAction(action, units)}</p>
+          {action.type === 'create_house' ? <HouseLayoutPreview rooms={action.rooms} plot={action.plot ?? plan.plot} units={units} /> : null}
           {choiceVariants(action).length ? <div className="mt-2"><p className="mb-1.5 text-[10px] font-semibold text-muted">Choose an item from the library</p><div className="flex gap-2 overflow-x-auto pb-1">{choiceVariants(action).map((variant) => <ChoiceCard key={variant.id} variant={variant} selected={isChoiceSelected(action, variant)} onClick={() => onChooseVariant(index, variant)} />)}</div></div> : null}
         </li>)}
         {plan.plot ? <li className="rounded-md bg-white/80 px-2.5 py-1.5 text-[11px] text-ink-text">{describePlotPatch(plan.plot)}</li> : null}
@@ -733,4 +817,17 @@ function describeAction(action: AssistantAction, units: Units): string {
 
 function readSessionValue(key: string): string {
   try { return sessionStorage.getItem(key) ?? '' } catch { return '' }
+}
+
+function readAssistantProvider(): AssistantProvider {
+  const stored = readSessionValue(PROVIDER_STORAGE)
+  return ASSISTANT_PROVIDERS.some((item) => item.id === stored) ? stored as AssistantProvider : 'groq'
+}
+
+function assistantProviderName(provider: AssistantProvider): string {
+  return ASSISTANT_PROVIDERS.find((item) => item.id === provider)?.label ?? 'AI provider'
+}
+
+function collectProviderSecrets(): string[] {
+  return [...ASSISTANT_PROVIDERS.map(({ id }) => readSessionValue(providerKeyStorage(id))), readSessionValue('archnova:groq-api-key')].filter(Boolean)
 }
